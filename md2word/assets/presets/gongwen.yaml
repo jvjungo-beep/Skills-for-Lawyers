@@ -1,0 +1,191 @@
+name: "公文档式"
+description: "标准公文版式：仿宋、固定24磅行距、当事人角色标签加粗、此致缩进/受理机关左对齐、落款右对齐、第X页页码"
+
+# 页面设置
+page:
+  width: 21.0      # cm (A4)
+  height: 29.7     # cm (A4)
+  margin_top: 2.54
+  margin_bottom: 2.54
+  margin_left: 3.18
+  margin_right: 3.18
+
+# 字体设置
+fonts:
+  default:
+    name: "仿宋"
+    name_alt: "仿宋_GB2312"
+    ascii: "Times New Roman"
+    size: 12      # pt (小四)
+    color: "#000000"
+    # 本机未安装 name 字体时，按此列表依次降级（解决 WPS 导出 PDF 字体版权报错）
+    fallback:
+      - "STFangsong"
+      - "华文仿宋"
+      - "仿宋_GB2312"
+      - "Songti SC"
+      - "宋体-简"
+      - "SimSun"
+      - "宋体"
+  check_installed: true
+
+# 标题设置（大标题小二 18pt 居中加粗；小标题小四加粗缩进）
+titles:
+  level1:
+    size: 18      # pt (小二)
+    bold: true
+    align: "center"
+    space_before: 6
+    space_after: 6
+    indent: 0
+  level2:
+    size: 12      # pt (小四)
+    bold: true
+    align: "justify"
+    indent: 24
+    space_before: 6
+    space_after: 6
+  level3:
+    size: 12      # pt (小四)
+    bold: true
+    align: "justify"
+    indent: 24
+    space_before: 6
+    space_after: 6
+  level4:
+    size: 12      # pt (小四)
+    bold: true
+    align: "justify"
+    indent: 24
+
+# 段落设置（固定 24 磅行距，段前后各 0.5 行）
+paragraph:
+  line_spacing_rule: "exactly"   # 固定磅值行距（formatter 读到后设 WD_LINE_SPACING.EXACTLY）
+  line_spacing_pt: 24
+  space_before_pt: 6    # 0.5 行（12pt × 0.5）
+  space_after_pt: 6
+  first_line_indent: 24  # 2个字符
+  align: "justify"
+
+# 页码设置（页面底部居中，格式"第 X 页"，10 号字）
+page_number:
+  enabled: true
+  format: "第X页"
+  font: "Times New Roman"
+  size: 10
+  position: "center"
+
+# 公文专用排版规则（仅本预设启用；其他预设无此键，行为零变化）
+# 规则移植自已归档的 标准格式转换/scripts/format_doc.py
+gongwen:
+  enabled: true
+  # 当事人信息行仅角色标签加粗：**原告：张三**，男 → 仅"原告："加粗
+  party_roles_bold: true
+  # "此致"首行缩进 2 个中文字符
+  zhici_indent_pt: 24
+  # 受理机关（此致下一行）左对齐，不缩进
+  authority_no_indent: true
+  # 落款右对齐，不缩进，落款前空两行
+  signature_right_align: true
+  signature_blank_lines: 2
+  # 中文大写日期识别（二〇二六年九月十二日）与阿拉伯日期识别
+  chinese_uppercase_date: true
+
+# 引号设置
+quotes:
+  convert_to_chinese: true
+
+# 表格设置
+table:
+  border_enabled: true
+  border_color: "#000000"
+  border_width: 4
+  line_spacing: 1.2
+  row_height_cm: 0.8
+  alignment: "center"
+  cell_margin:
+    top: 30
+    bottom: 30
+    left: 60
+    right: 60
+  vertical_align: "center"
+
+  # 表格标题行（第一行）格式
+  header:
+    font: "Times New Roman"
+    size: 10.5
+    bold: true
+    color: "#000000"
+
+  # 表格正文格式
+  body:
+    font: "仿宋"
+    font_alt: "仿宋_GB2312"
+    size: 10.5
+    color: "#000000"
+
+# 代码块设置
+code_block:
+  # 语言标签格式（代码块开头的 [language] 标签）
+  label:
+    font: "Times New Roman"
+    size: 10
+    color: "#808080"
+
+  # 代码内容格式
+  content:
+    font: "Times New Roman"
+    size: 10
+    color: "#333333"
+    left_indent: 24
+    line_spacing: 1.2
+
+# 行内代码设置
+inline_code:
+  font: "Times New Roman"
+  size: 10
+  color: "#333333"
+
+# 引用块设置
+quote:
+  background_color: "#EAEAEA"
+  left_indent_inches: 0.2
+  font_size: 9
+  line_spacing: 1.5
+
+# 数学公式设置
+math:
+  font: "Times New Roman"
+  size: 11
+  italic: true
+  color: "#00008B"
+
+# 图片设置
+image:
+  display_ratio: 1.0
+  max_width_cm: 14.64
+  target_dpi: 260
+  show_caption: true
+
+# 分割线设置
+horizontal_rule:
+  character: "─"
+  repeat_count: 55
+  font: "Times New Roman"
+  size: 12
+  color: "#808080"
+  alignment: "center"
+
+# 列表设置
+lists:
+  bullet:
+    marker: "•"
+    indent: 24
+
+  numbered:
+    indent: 24
+    preserve_format: true
+
+  task:
+    unchecked: "☐"
+    checked: "☑"

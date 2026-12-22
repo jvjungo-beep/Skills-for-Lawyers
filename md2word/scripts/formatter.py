@@ -7,11 +7,54 @@
 
 import re
 from docx.shared import Pt, RGBColor
-from docx.enum.text import WD_PARAGRAPH_ALIGNMENT
+from docx.enum.text import WD_PARAGRAPH_ALIGNMENT, WD_LINE_SPACING
 from docx.oxml.ns import qn
+from docx.oxml.shared import OxmlElement
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
 
 # 导入配置模块
 from config import Config, get_config
+
+# Markdown 行内链接：[显示文本](URL)、[显示文本](URL "title")
+# 负向断言排除图片语法 ![alt](path)（图片由 md2word 单独处理）。
+LINK_PATTERN = re.compile(r'(?<!!)\[([^\]\n]+)\]\(([^)\s]+)(?:\s+"[^"\n]*")?\)')
+
+# 显示文本本身不含出处的泛化标签：法律/检索类文档的打印稿需要把 URL 印出来，
+# 故在这些标签后补记 URL，避免纸质件丢失出处。
+# 仅收录"打印稿会丢失出处"的引用型标签；md/json 之类的本地轨迹链接不加，
+# 否则 file:// 长路径会把表格撑到不可读。
+_GENERIC_LINK_LABELS = {
+    '来源页面', '来源', '原文', '链接', '出处', 'link', 'source',
+}
+
+
+# 正文与 Markdown 表格共用同一组行内格式规则。下划线强调要求分隔符
+# 位于单词边界；Python 的 ``\w`` 同时覆盖 ASCII 字母数字、中文与下划线，
+# 因此技术标识内部的 ``_`` / ``__`` 不会被误当作强调标记。
+INLINE_FORMAT_PATTERNS = (
+    (r'\*\*\*(.*?)\*\*\*', {'bold': True, 'italic': True}),
+    (r'(?<!\w)___(.*?)___(?!\w)', {'bold': True, 'italic': True}),
+    (r'\*\*(.*?)\*\*', {'bold': True}),
+    (r'(?<!\w)__(.*?)__(?!\w)', {'bold': True}),
+    (r'(?<!\*)\*([^*\n]+?)\*(?!\*)', {'italic': True}),
+    (r'(?<!\w)_([^_\n]+?)_(?!\w)', {'italic': True}),
+    (r'<strong>(.*?)</strong>', {'bold': True}),
+    (r'<b>(.*?)</b>', {'bold': True}),
+    (r'<em>(.*?)</em>', {'italic': True}),
+    (r'<i>(.*?)</i>', {'italic': True}),
+    (r'<u>(.*?)</u>', {'underline': True}),
+    (r'~~(.*?)~~', {'strikethrough': True}),
+    (r'<s>(.*?)</s>', {'strikethrough': True}),
+    (r'<del>(.*?)</del>', {'strikethrough': True}),
+    (r'<strike>(.*?)</strike>', {'strikethrough': True}),
+    (r'`([^`\n]+)`', {'code': True}),
+    (r'\$([^$\n]+?)\$', {'math': True}),
+)
+
+
+def contains_inline_formatting(text):
+    """返回文本是否包含生产解析器支持的行内格式。"""
+    return any(re.search(pattern, text) for pattern, _ in INLINE_FORMAT_PATTERNS)
 
 
 def convert_quotes_to_chinese(text):
@@ -74,7 +117,10 @@ def convert_quotes_to_chinese(text):
             # 保留英文缩写/所有格中的撇号：字母-撇号-字母
             prev_c = text[i - 1] if i > 0 else ''
             next_c = text[i + 1] if i + 1 < len(text) else ''
-            if prev_c.isalpha() and next_c.isalpha():
+            # 只对 ASCII 字母保留撇号（英文缩写/所有格 don't/it's/O'Brien）。
+            # 中文 isalpha() 也返回 True，必须 isascii() 限定，否则「中文'中文」
+            # 被误判为英文所有格、本该转中文单引号却保留 ASCII 撇号（bug fix）。
+            if prev_c.isascii() and prev_c.isalpha() and next_c.isascii() and next_c.isalpha():
                 result.append("'")
                 i += 1
                 continue
@@ -101,8 +147,59 @@ def convert_quotes_to_chinese(text):
     return text
 
 
+def _add_plain_text(paragraph, text, title_level, is_quote):
+    """按行内格式规则写入一段普通文本（含加粗/斜体等）。"""
+    text_parts = parse_formatted_text(text, INLINE_FORMAT_PATTERNS)
+    for part_text, formats in text_parts:
+        if part_text:  # 只有非空文本才创建run
+            run = paragraph.add_run(part_text)
+            set_run_format_with_styles(run, formats, title_level=title_level, is_quote=is_quote)
+
+
+def add_hyperlink(paragraph, text, url, title_level=0, is_quote=False):
+    """写入一个真正的 Word 超链接 run。
+
+    早期版本不识别 Markdown 链接，Word 稿里会留下 `[文字](url)` 的原始标记；
+    法律/检索类文档的"出处"字段尤其依赖可点击链接，故在此补上。
+    """
+    if not url:
+        _add_plain_text(paragraph, text, title_level, is_quote)
+        return None
+    try:
+        r_id = paragraph.part.relate_to(url, RT.HYPERLINK, is_external=True)
+    except Exception:
+        # 关系写入失败（非法 URL 等）时降级为普通文本，保证内容不丢
+        _add_plain_text(paragraph, f'{text}（{url}）', title_level, is_quote)
+        return None
+
+    hyperlink = OxmlElement('w:hyperlink')
+    hyperlink.set(qn('r:id'), r_id)
+
+    new_run = OxmlElement('w:r')
+    rPr = OxmlElement('w:rPr')
+
+    color = OxmlElement('w:color')
+    color.set(qn('w:val'), '0563C1')
+    rPr.append(color)
+
+    underline = OxmlElement('w:u')
+    underline.set(qn('w:val'), 'single')
+    rPr.append(underline)
+
+    new_run.append(rPr)
+
+    t = OxmlElement('w:t')
+    t.set(qn('xml:space'), 'preserve')
+    t.text = text
+    new_run.append(t)
+
+    hyperlink.append(new_run)
+    paragraph._p.append(hyperlink)
+    return hyperlink
+
+
 def parse_text_formatting(paragraph, text, title_level=0, is_quote=False):
-    """解析文本格式（支持加粗、斜体、下划线，转换引号为中文）"""
+    """解析文本格式（支持加粗、斜体、下划线、超链接，转换引号为中文）"""
 
     # 转换英文引号为中文引号
     text = convert_quotes_to_chinese(text)
@@ -110,33 +207,20 @@ def parse_text_formatting(paragraph, text, title_level=0, is_quote=False):
     # 先处理<br>标签为段内换行
     segments = re.split(r'<br\s*/?>', text, flags=re.IGNORECASE)
 
-    # 使用正则表达式解析所有格式标记
-    format_patterns = [
-        (r'\*\*\*(.*?)\*\*\*', {'bold': True, 'italic': True}),
-        (r'___(.*?)___', {'bold': True, 'italic': True}),
-        (r'\*\*(.*?)\*\*', {'bold': True}),
-        (r'__(.*?)__', {'bold': True}),
-        (r'(?<!\*)\*([^*\n]+?)\*(?!\*)', {'italic': True}),
-        (r'(?<!_)_([^_\n]+?)_(?!_)', {'italic': True}),
-        (r'<strong>(.*?)</strong>', {'bold': True}),
-        (r'<b>(.*?)</b>', {'bold': True}),
-        (r'<em>(.*?)</em>', {'italic': True}),
-        (r'<i>(.*?)</i>', {'italic': True}),
-        (r'<u>(.*?)</u>', {'underline': True}),
-        (r'~~(.*?)~~', {'strikethrough': True}),
-        (r'<s>(.*?)</s>', {'strikethrough': True}),
-        (r'<del>(.*?)</del>', {'strikethrough': True}),
-        (r'<strike>(.*?)</strike>', {'strikethrough': True}),
-        (r'`([^`\n]+)`', {'code': True}),
-        (r'\$([^$\n]+?)\$', {'math': True}),  # LaTeX数学公式支持
-    ]
-
     for idx, segment in enumerate(segments):
-        text_parts = parse_formatted_text(segment, format_patterns)
-        for part_text, formats in text_parts:
-            if part_text:  # 只有非空文本才创建run
-                run = paragraph.add_run(part_text)
-                set_run_format_with_styles(run, formats, title_level=title_level, is_quote=is_quote)
+        pos = 0
+        for match in LINK_PATTERN.finditer(segment):
+            if match.start() > pos:
+                _add_plain_text(paragraph, segment[pos:match.start()], title_level, is_quote)
+            label, url = match.group(1), match.group(2)
+            add_hyperlink(paragraph, label, url, title_level=title_level, is_quote=is_quote)
+            # 泛化标签（"来源页面"/"md" 等）本身不带出处，补记 URL 便于打印稿引用
+            if label.strip() in _GENERIC_LINK_LABELS:
+                run = paragraph.add_run(f'（{url}）')
+                set_run_format_with_styles(run, {}, title_level=title_level, is_quote=is_quote)
+            pos = match.end()
+        if pos < len(segment):
+            _add_plain_text(paragraph, segment[pos:], title_level, is_quote)
         if idx < len(segments) - 1:
             paragraph.add_run().add_break()
 
@@ -150,10 +234,27 @@ def parse_formatted_text(text, format_patterns):
     parts = []
     current_pos = 0
 
+    # 反引号代码段内的 Markdown 标记必须按字面量保留。这里只保护
+    # 非代码匹配的起止标记，避免 `_` / `*` 等从一个代码段跨到
+    # 另一个代码段；完整包围代码段的外层格式维持既有行为。
+    code_ranges = []
+    for pattern, format_dict in format_patterns:
+        if format_dict.get('code', False):
+            code_ranges.extend(
+                (match.start(), match.end())
+                for match in re.finditer(pattern, text)
+            )
+
     # 查找所有格式标记的位置
     all_matches = []
     for pattern, format_dict in format_patterns:
         for match in re.finditer(pattern, text):
+            if not format_dict.get('code', False) and any(
+                code_start <= match.start() < code_end
+                or code_start <= match.end() - 1 < code_end
+                for code_start, code_end in code_ranges
+            ):
+                continue
             all_matches.append({
                 'start': match.start(),
                 'end': match.end(),
@@ -297,8 +398,8 @@ def set_run_format_with_styles(run, formats, title_level=0, is_quote=False):
         font.size = Pt(title_config.get('size', 15))
         font.bold = title_config.get('bold', True)
     elif is_quote:
-        # 引用使用较小字号
-        font.size = Pt(12)
+        quote_config = config.get('quote', {})
+        font.size = Pt(quote_config.get('font_size') or font_config.get('size', 12))
         font.bold = False
     else:
         font.size = Pt(font_config.get('size', 12))
@@ -307,12 +408,28 @@ def set_run_format_with_styles(run, formats, title_level=0, is_quote=False):
     # 应用Markdown格式
     if formats.get('code', False):
         code_config = config.get('inline_code', {})
-        font.name = code_config.get('font', 'Times New Roman')
+        code_font = code_config.get('font', 'Consolas')
+        font.name = code_font
         font.size = Pt(code_config.get('size', 10))
         font.color.rgb = hex_to_rgb(code_config.get('color', '#333333'))
-        run._element.rPr.rFonts.set(qn('w:ascii'), font.name)
-        run._element.rPr.rFonts.set(qn('w:hAnsi'), font.name)
-        run._element.rPr.rFonts.set(qn('w:eastAsia'), font.name)
+        rPr = run._element.get_or_add_rPr()
+        rFonts = rPr.find(qn('w:rFonts'))
+        if rFonts is None:
+            rFonts = OxmlElement('w:rFonts')
+            rPr.insert(0, rFonts)
+        rFonts.set(qn('w:ascii'), code_font)
+        rFonts.set(qn('w:hAnsi'), code_font)
+        rFonts.set(qn('w:eastAsia'), code_config.get('east_asia_font', '等线'))
+        rFonts.set(qn('w:cs'), code_font)
+        bg = code_config.get('background_color')
+        if bg:
+            shd = rPr.find(qn('w:shd'))
+            if shd is None:
+                shd = OxmlElement('w:shd')
+                rPr.append(shd)
+            shd.set(qn('w:val'), 'clear')
+            shd.set(qn('w:color'), 'auto')
+            shd.set(qn('w:fill'), bg.lstrip('#'))
     elif formats.get('math', False):
         math_config = config.get('math', {})
         font.name = math_config.get('font', 'Times New Roman')
@@ -340,7 +457,13 @@ def set_paragraph_format(paragraph, title_level=0, is_quote=False):
 
     # 设置段落格式
     paragraph_format = paragraph.paragraph_format
-    paragraph_format.line_spacing = paragraph_config.get('line_spacing', 1.5)
+    line_spacing_rule = paragraph_config.get('line_spacing_rule')
+    if line_spacing_rule and str(line_spacing_rule).lower() == 'exactly':
+        # 固定磅值行距（gongwen 等公文预设使用，如 24 磅）
+        paragraph_format.line_spacing_rule = WD_LINE_SPACING.EXACTLY
+        paragraph_format.line_spacing = Pt(paragraph_config.get('line_spacing_pt', 24))
+    else:
+        paragraph_format.line_spacing = paragraph_config.get('line_spacing', 1.5)
 
     if title_level == 1:
         # 一级标题配置
@@ -375,17 +498,25 @@ def set_paragraph_format(paragraph, title_level=0, is_quote=False):
         paragraph_format.space_after = Pt(title_config.get('space_after', 0))
         paragraph_format.first_line_indent = Pt(title_config.get('indent', 24))
     elif is_quote:
-        # 引用：两端对齐，无首行缩进
-        paragraph_format.alignment = WD_PARAGRAPH_ALIGNMENT.JUSTIFY
+        quote_config = config.get('quote', {})
+        paragraph_format.line_spacing = (
+            quote_config.get('line_spacing')
+            or paragraph_config.get('line_spacing', 1.5)
+        )
+        paragraph_format.alignment = parse_alignment(
+            quote_config.get('align', paragraph_config.get('align', 'justify'))
+        )
         paragraph_format.space_before = Pt(0)
         paragraph_format.space_after = Pt(0)
-        paragraph_format.first_line_indent = Pt(0)
+        paragraph_format.first_line_indent = Pt(
+            quote_config.get('first_line_indent', 0)
+        )
     else:
-        # 正文段落配置
+        # 正文段落配置（段前段后支持 space_before_pt/space_after_pt，gongwen 等预设使用；未配置时保持 0）
         align_str = paragraph_config.get('align', 'justify')
         paragraph_format.alignment = parse_alignment(align_str)
-        paragraph_format.space_before = Pt(0)
-        paragraph_format.space_after = Pt(0)
+        paragraph_format.space_before = Pt(paragraph_config.get('space_before_pt', paragraph_config.get('space_before', 0)))
+        paragraph_format.space_after = Pt(paragraph_config.get('space_after_pt', paragraph_config.get('space_after', 0)))
         paragraph_format.first_line_indent = Pt(paragraph_config.get('first_line_indent', 24))
 
     # 确保所有runs都有正确的格式
@@ -449,3 +580,143 @@ def hex_to_rgb(hex_color: str):
         b = int(hex_color[4:6], 16)
         return RGBColor(r, g, b)
     return RGBColor(0, 0, 0)  # 默认黑色
+
+
+
+# ============================================================================
+# 公文档式后处理（gongwen 预设门控）
+# 规则移植自已归档的 标准格式转换/scripts/format_doc.py
+# ============================================================================
+
+# 当事人角色词列表（覆盖各类法律文书常见角色）
+PARTY_ROLES = (
+    r"控告人|被控告人|原告|被告|上诉人|被上诉人|申请人|被申请人|答辩人|"
+    r"再审申请人|再审被申请人|异议人|第三人|申请执行人|被执行人|"
+    r"异议申请人|复议申请人|案外人|利害关系人|"
+    r"委托诉讼代理人|法定代表人|具状人|起诉人|申诉人|被申诉人|"
+    r"原审原告|原审被告|原审第三人|申请再审人|被申请再审人|"
+    r"附带民事诉讼原告|附带民事诉讼被告|自诉人|被害人|"
+    r"辩护人|诉讼代理人|法定代理人|负责人|经营者"
+)
+
+# 当事人信息行角色标签（如 **原告：张三**，男 → 仅"原告："加粗）
+_PARTY_LABEL_RE = re.compile(r"^(" + PARTY_ROLES + r")([一二三四五六七八九十]*)[：:]")
+
+_AUTHORITY_KEYWORDS = ("公安局", "人民法院", "人民检察院", "仲裁委员会", "监察委员会")
+
+
+def _is_authority_line(text):
+    """判断是否为受理机关行"""
+    return any(kw in text for kw in _AUTHORITY_KEYWORDS)
+
+
+def _is_inline_signature(text):
+    """判断是否为落款行（排除受理机关）"""
+    text = text.strip()
+    if not text:
+        return False
+    if _is_authority_line(text):
+        return False
+    # 日期（阿拉伯数字）
+    if re.match(r"^\d{4}年\s*\d{1,2}?\s*月\s*\d{1,2}?\s*日$", text):
+        return True
+    if re.match(r"^日期[：:]\s*\d{4}年", text):
+        return True
+    # 日期（中文大写，允许月日后留空供手写填写）
+    if re.match(r"^[二〇○零一二三四五六七八九十]+年\s*[一二三四五六七八九十]+\s*月\s*[一二三四五六七八九十]*\s*日$", text):
+        return True
+    # 人员落款（排除文件开头的当事人信息长段落）
+    if re.match(r"^(控告人|答辩人|申请人|具状人|起诉人|上诉人|申诉人|异议人|复议申请人|申请执行人|委托诉讼代理人|法定代表人)[：:]", text):
+        if len(text) <= 40 or "（盖章）" in text or "（签章）" in text:
+            return True
+    # 单位落款（律师事务所、公司、协会等；受理机关已在上方排除）
+    if len(text) <= 40 and re.search(
+        r"(律师事务所|事务所|有限责任公司|有限公司|公司|协会|中心|学院|大学)$", text
+    ):
+        return True
+    return False
+
+
+def _split_party_role_bold(paragraph):
+    """当事人信息段：仅角色标签加粗，其余正常。
+
+    md2word 的 parse_text_formatting 已把 `**原告：张三**，男` 解析为
+    「加粗 run("原告：张三") + 正常 run("，男")」。这里只把首个加粗 run
+    的「角色标签」部分保留加粗，其余文字拆入新 run（正常）。
+    无加粗标记的当事人信息行不做处理。
+    """
+    if not paragraph.runs:
+        return
+    first_run = paragraph.runs[0]
+    if not first_run.bold:
+        return
+    m = _PARTY_LABEL_RE.match(first_run.text)
+    if not m:
+        return
+    rest = first_run.text[m.end():]
+    if not rest:
+        return
+    # 首个 run 保留标签部分（加粗）；其余文字移入紧随其后的新 run（正常）
+    first_run.text = first_run.text[:m.end()]
+    new_run = paragraph.add_run(rest)
+    first_run._r.addnext(new_run._r)
+    set_run_format(new_run, 0)
+
+
+def apply_gongwen_pass(doc, config=None):
+    """公文档式后处理：此致缩进、受理机关左对齐、落款右对齐并前插空行、
+    当事人角色标签加粗。仅当配置含 gongwen.enabled 时执行，其他预设零影响。"""
+    if config is None:
+        config = get_config()
+    gongwen = config.get('gongwen', {})
+    if not gongwen.get('enabled', False):
+        return
+
+    zhici_indent_pt = gongwen.get('zhici_indent_pt', 24)
+    blank_lines = gongwen.get('signature_blank_lines', 2)
+
+    paras = list(doc.paragraphs)
+
+    # 1) 从尾部反向扫描：识别落款块与受理机关行（仅紧跟在"此致"之后才按受理机关处理）
+    sig_idx = set()
+    authority_idx = None
+    for idx in range(len(paras) - 1, -1, -1):
+        text = paras[idx].text.strip()
+        if not text:
+            continue
+        if _is_inline_signature(text):
+            sig_idx.add(idx)
+            continue
+        if _is_authority_line(text):
+            prev_idx = idx - 1
+            while prev_idx >= 0 and not paras[prev_idx].text.strip():
+                prev_idx -= 1
+            if prev_idx >= 0 and paras[prev_idx].text.strip() == "此致":
+                authority_idx = idx
+        break
+
+    # 2) 第一个落款段落前插入空段
+    first_sig_idx = min(sig_idx) if sig_idx else None
+    if first_sig_idx is not None:
+        sig_para = paras[first_sig_idx]
+        for _ in range(blank_lines):
+            empty_p = doc.add_paragraph()
+            sig_para._element.addprevious(empty_p._element)
+
+    # 3) 逐段调整（基于插入前的段落对象与索引，不受插入影响）
+    for idx, para in enumerate(paras):
+        text = para.text.strip()
+        if idx in sig_idx:
+            # 落款：右对齐，无缩进
+            para.paragraph_format.alignment = WD_PARAGRAPH_ALIGNMENT.RIGHT
+            para.paragraph_format.first_line_indent = Pt(0)
+        elif idx == authority_idx:
+            # 受理机关（此致下一行）：左对齐，不缩进
+            para.paragraph_format.alignment = WD_PARAGRAPH_ALIGNMENT.LEFT
+            para.paragraph_format.first_line_indent = Pt(0)
+        elif text == "此致":
+            # "此致"：缩进两字符
+            para.paragraph_format.alignment = WD_PARAGRAPH_ALIGNMENT.LEFT
+            para.paragraph_format.first_line_indent = Pt(zhici_indent_pt)
+        else:
+            _split_party_role_bold(para)

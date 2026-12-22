@@ -43,11 +43,20 @@ titles:
     align: "left"
     indent: 0
 
+pagination:
+  page_break_before_headings: []
+
 # 段落设置
 paragraph:
   line_spacing: 1.5
   first_line_indent: 24
   align: "justify"
+
+# 法律文书结构识别：极简黑白版同样保持抬头加粗顶格、落款右对齐且前空两行
+legal_layout:
+  enabled: true
+  salutation_bold: true
+  blank_lines_before_signature: 2
 
 # 页码设置
 page_number:
@@ -67,6 +76,7 @@ table:
   border_color: "#000000"
   border_width: 4
   line_spacing: 1.2
+  space_after: 6
   row_height_cm: 0.8
   alignment: "center"
   cell_margin:
@@ -113,10 +123,15 @@ inline_code:
 
 # 引用块设置
 quote:
-  background_color: "#EAEAEA"
-  left_indent_inches: 0.2
+  background_color: "#F5F5F5"
+  padding: {top: 5, bottom: 5, left: 6, right: 6}
+  space_before: 6
+  space_after: 6
+  paragraph_spacing: 6
   font_size: 9
   line_spacing: 1.5
+  first_line_indent: 0
+  align: justify
 
 # 数学公式设置
 math:
@@ -134,6 +149,11 @@ image:
 
 # 分割线设置
 horizontal_rule:
+  # border: 段落底边框渲染分割线（默认，自适应栏宽不折行）；character: 重复字符（旧实现，兼容保留）
+  # border_size 单位 1/8 pt（6=0.75pt），border_space 为边框与文字间距 pt
+  style: border
+  border_size: 6
+  border_space: 1
   character: "─"
   repeat_count: 55
   font: "Times New Roman"

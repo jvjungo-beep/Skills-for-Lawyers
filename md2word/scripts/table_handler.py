@@ -20,6 +20,21 @@ from bs4 import BeautifulSoup, NavigableString
 from config import Config, get_config
 
 
+def add_table_space_after(doc, table_config=None):
+    """Add the configured exact-height gap owned by a data table component."""
+    if table_config is None:
+        table_config = get_config().get('table', {})
+    height_pt = float(table_config.get('space_after', 6) or 0)
+    if height_pt <= 0:
+        return None
+
+    paragraph = doc.add_paragraph()
+    paragraph.paragraph_format.space_before = Pt(0)
+    paragraph.paragraph_format.space_after = Pt(0)
+    paragraph.paragraph_format.line_spacing = Pt(height_pt)
+    return paragraph
+
+
 def set_cell_background_color(cell, color_hex):
     """设置单元格背景色"""
     if not color_hex:
@@ -30,6 +45,80 @@ def set_cell_background_color(cell, color_hex):
     shading_elm.set(qn('w:color'), 'auto')
     shading_elm.set(qn('w:fill'), color)
     cell._tc.get_or_add_tcPr().append(shading_elm)
+
+
+def _apply_rounded_corners(table, border_color, border_width):
+    """为表格四角单元格应用圆角边框效果。
+
+    Word 原生不支持 CSS 圆角，通过为四角单元格单独设置 tcBorders
+    并使用稍浅/稍细的外边框来模拟圆角视觉。外部边框用细线、内部网格
+    保持原边框粗细，形成层次感。
+
+    Args:
+        table: docx Table 对象
+        border_color: 十六进制颜色（不含#）
+        border_width: 边框粗细（1/8 pt 单位）
+    """
+    if not table.rows or not table.columns:
+        return
+    num_rows = len(table.rows)
+    num_cols = len(table.columns)
+    # 四角单元格坐标
+    corners = [
+        (0, 0),                       # 左上
+        (0, num_cols - 1),           # 右上
+        (num_rows - 1, 0),           # 左下
+        (num_rows - 1, num_cols - 1)  # 右下
+    ]
+    # 圆角视觉：外部边框略细，使用稍浅的颜色
+    outer_width = max(1, int(border_width * 0.6))
+    # 使用稍浅的边框色模拟圆角的柔和过渡
+    light_color = _lighten_color(border_color, 0.35)
+
+    for ri, ci in corners:
+        cell = table.cell(ri, ci)
+        tc = cell._tc
+        tcPr = tc.get_or_add_tcPr()
+        # 移除已有的 tcBorders
+        for old in tcPr.findall(qn('w:tcBorders')):
+            tcPr.remove(old)
+        # 构建 tcBorders：外部边框用浅色细线，内部保持原样
+        borders_xml = (
+            f'<w:tcBorders xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        )
+        # 左上角：top + left 用浅色
+        if ri == 0 and ci == 0:
+            borders_xml += f'<w:top w:val="single" w:sz="{outer_width}" w:space="0" w:color="{light_color}"/>'
+            borders_xml += f'<w:left w:val="single" w:sz="{outer_width}" w:space="0" w:color="{light_color}"/>'
+        # 右上角：top + right 用浅色
+        elif ri == 0 and ci == num_cols - 1:
+            borders_xml += f'<w:top w:val="single" w:sz="{outer_width}" w:space="0" w:color="{light_color}"/>'
+            borders_xml += f'<w:right w:val="single" w:sz="{outer_width}" w:space="0" w:color="{light_color}"/>'
+        # 左下角：bottom + left 用浅色
+        elif ri == num_rows - 1 and ci == 0:
+            borders_xml += f'<w:bottom w:val="single" w:sz="{outer_width}" w:space="0" w:color="{light_color}"/>'
+            borders_xml += f'<w:left w:val="single" w:sz="{outer_width}" w:space="0" w:color="{light_color}"/>'
+        # 右下角：bottom + right 用浅色
+        elif ri == num_rows - 1 and ci == num_cols - 1:
+            borders_xml += f'<w:bottom w:val="single" w:sz="{outer_width}" w:space="0" w:color="{light_color}"/>'
+            borders_xml += f'<w:right w:val="single" w:sz="{outer_width}" w:space="0" w:color="{light_color}"/>'
+        borders_xml += f'</w:tcBorders>'
+        try:
+            tcPr.append(parse_xml(borders_xml))
+        except Exception:
+            pass
+
+
+def _lighten_color(hex_color, factor=0.35):
+    """将十六进制颜色变亮（向白色混合）"""
+    hex_color = hex_color.lstrip('#')
+    r = int(hex_color[0:2], 16)
+    g = int(hex_color[2:4], 16)
+    b = int(hex_color[4:6], 16)
+    r = min(255, int(r + (255 - r) * factor))
+    g = min(255, int(g + (255 - g) * factor))
+    b = min(255, int(b + (255 - b) * factor))
+    return f'{r:02X}{g:02X}{b:02X}'
 
 
 def is_separator_line(line):
@@ -221,6 +310,13 @@ def create_word_table(doc, table_lines, md_file_path=None):
     # 调整列宽
     adjust_table_column_width(table)
 
+    # 圆角边框效果
+    if table_config.get('rounded_corners', False) and border_enabled:
+        _apply_rounded_corners(table, border_color.lstrip('#'), border_width)
+
+    add_table_space_after(doc, table_config)
+    return table
+
 
 def parse_table_row(line):
     """解析表格行，提取单元格内容"""
@@ -244,32 +340,17 @@ def parse_table_row(line):
 
 def contains_markdown_formatting(text):
     """检查文本是否包含Markdown格式标记"""
-    format_patterns = [
-        r'!\[.*?\]\([^)]+\)',  # 图片语法
-        r'\*\*\*.*?\*\*\*',  # 加粗斜体
-        r'\*\*.*?\*\*',      # 加粗
-        r'\*.*?\*',          # 斜体
-        r'___.*?___',        # 加粗斜体
-        r'__.*?__',          # 加粗
-        r'_.*?_',            # 斜体
-        r'<u>.*?</u>',       # 下划线
-        r'<strong>.*?</strong>',  # HTML 加粗
-        r'<b>.*?</b>',       # HTML 加粗
-        r'<em>.*?</em>',     # HTML 斜体
-        r'<i>.*?</i>',       # HTML 斜体
-        r'<s>.*?</s>',       # HTML 删除线
-        r'<del>.*?</del>',   # HTML 删除线
-        r'<strike>.*?</strike>',  # HTML 删除线
-        r'~~.*?~~',          # 删除线
-        r'`.*?`',            # 行内代码
-        r'<br\s*/?>',       # 换行标签
-        r'\$.*?\$',         # LaTeX数学公式
-    ]
+    from formatter import contains_inline_formatting
 
-    for pattern in format_patterns:
-        if re.search(pattern, text):
-            return True
-    return False
+    from formatter import LINK_PATTERN
+
+    return bool(
+        re.search(r'!\[.*?\]\([^)]+\)', text)
+        or re.search(r'<br\s*/?>', text, flags=re.IGNORECASE)
+        # 行内链接同样需要走富文本渲染路径，否则会退化成 [文字](url) 原文
+        or LINK_PATTERN.search(text)
+        or contains_inline_formatting(text)
+    )
 
 
 def parse_table_cell_formatting(cell, text, is_header=False, md_file_path=None):
@@ -360,7 +441,20 @@ def parse_table_cell_formatting(cell, text, is_header=False, md_file_path=None):
 
 def _render_text_into_cell(cell, text, is_header):
     """将格式化文本（不含图片 markdown 语法）写入表格 cell"""
-    from formatter import convert_quotes_to_chinese, parse_formatted_text
+    from formatter import (
+        INLINE_FORMAT_PATTERNS,
+        LINK_PATTERN,
+        add_hyperlink,
+        convert_quotes_to_chinese,
+        parse_formatted_text,
+    )
+
+    def _plain(segment_text):
+        text_parts = parse_formatted_text(segment_text, INLINE_FORMAT_PATTERNS)
+        for part_text, formats in text_parts:
+            if part_text:  # 只有非空文本才创建run
+                run = cell.paragraphs[0].add_run(part_text)
+                set_table_run_format(run, formats, is_header)
 
     # 转换引号
     text = convert_quotes_to_chinese(text)
@@ -368,35 +462,18 @@ def _render_text_into_cell(cell, text, is_header):
     # 支持<br>换行：拆分后逐段处理
     parts_by_br = re.split(r'<br\s*/?>', text, flags=re.IGNORECASE)
 
-    # 解析格式
-    format_patterns = [
-        (r'\*\*\*(.*?)\*\*\*', {'bold': True, 'italic': True}),
-        (r'___(.*?)___', {'bold': True, 'italic': True}),
-        (r'\*\*(.*?)\*\*', {'bold': True}),
-        (r'__(.*?)__', {'bold': True}),
-        (r'(?<!\*)\*([^*\n]+?)\*(?!\*)', {'italic': True}),
-        (r'(?<!_)_([^_\n]+?)_(?!_)', {'italic': True}),
-        (r'<strong>(.*?)</strong>', {'bold': True}),
-        (r'<b>(.*?)</b>', {'bold': True}),
-        (r'<em>(.*?)</em>', {'italic': True}),
-        (r'<i>(.*?)</i>', {'italic': True}),
-        (r'<u>(.*?)</u>', {'underline': True}),
-        (r'~~(.*?)~~', {'strikethrough': True}),
-        (r'<s>(.*?)</s>', {'strikethrough': True}),
-        (r'<del>(.*?)</del>', {'strikethrough': True}),
-        (r'<strike>(.*?)</strike>', {'strikethrough': True}),
-        (r'`([^`\n]+)`', {'code': True}),
-        (r'\$([^$\n]+?)\$', {'math': True}),  # LaTeX数学公式支持
-    ]
-
     for idx, segment in enumerate(parts_by_br):
         if idx > 0:
             cell.paragraphs[0].add_run().add_break()
-        text_parts = parse_formatted_text(segment, format_patterns)
-        for part_text, formats in text_parts:
-            if part_text:  # 只有非空文本才创建run
-                run = cell.paragraphs[0].add_run(part_text)
-                set_table_run_format(run, formats, is_header)
+        # 行内 Markdown 链接渲染为真正的 Word 超链接（出处链接多落在表格里）
+        pos = 0
+        for match in LINK_PATTERN.finditer(segment):
+            if match.start() > pos:
+                _plain(segment[pos:match.start()])
+            add_hyperlink(cell.paragraphs[0], match.group(1), match.group(2))
+            pos = match.end()
+        if pos < len(segment):
+            _plain(segment[pos:])
 
 
 def set_table_run_format(run, formats, is_header=False):
@@ -510,26 +587,64 @@ def adjust_table_column_width(table):
         if col_count == 0:
             return
 
-        # 收集每列每个单元格的内容长度
-        cell_lengths = {i: [] for i in range(col_count)}
+        # 收集每列每个单元格的内容长度（权重字+真实字双口径）
+        cell_lengths = {i: [] for i in range(col_count)}        # 权重字(中文×2 ASCII×1)给 P80 瓜分用
+        cell_lengths_real = {i: [] for i in range(col_count)}   # 真实字(中文×1 ASCII×0.5)给列类型判定用
         seen = set()
         for row in table.rows:
             for ci, cell in enumerate(row.cells):
                 if ci >= col_count:
                     continue
-                cell_id = id(cell._tc)
-                if cell_id in seen:
-                    continue
-                seen.add(cell_id)
+                # 不去重: 13行2列无合并, seen 在某些 python-docx 版本下会误判 tc 重复
                 text = cell.text.strip()
-                content_len = sum(2.0 if ord(c) > 127 else 1.0 for c in text)
-                cell_lengths[ci].append(content_len)
+                w_len = sum(2.0 if ord(c) > 127 else 1.0 for c in text)  # 权重字
+                r_len = sum(1 if ord(c) > 127 else 0.5 for c in text)     # 真实字
+                cell_lengths[ci].append(max(1.0, w_len))
+                cell_lengths_real[ci].append(max(1.0, r_len))
 
-        widths_cm = _calc_column_widths(cell_lengths, col_count, config)
+        # 最小必要列宽：按"表头真实字符数"算（不是最长单元格）
+        # 原因：表头装得下 → 该列所有短行也装得下（"稳定层"/"业务层"3字与"层级"同列）
+        # 长单元格物理上必换行，不作为保底（不然会把整列压出页面）
+        # Word 12pt 中文字符约 0.32cm, ASCII 约 0.16cm, 单元格左右内边距 0.84cm
+        # 字符数按真实字数算（中文 1 字，英文/数字 0.5 字取整为 1）—— 不再用 P80 的"中文×2"权重（那是相对权重，不是物理字符数）
+        cell_margin_cm = 0.84
+        min_needed_cm = []
+        if table.rows:
+            header_cells = table.rows[0].cells
+            for ci in range(col_count):
+                text = header_cells[ci].text.strip() if ci < len(header_cells) else ''
+                # 真实字符数：中文算 1, ASCII 算 0.5, ceil
+                real_chars = sum(1 if ord(c) > 127 else 0.5 for c in text)
+                real_chars = max(1, int(real_chars + 0.5))
+                content_w = real_chars * 0.32  # 中文为主按 0.32/字
+                min_needed_cm.append(content_w + cell_margin_cm)
+        else:
+            min_needed_cm = [1.5] * col_count
+        widths_cm = _calc_column_widths(cell_lengths, col_count, config, min_needed_cm=min_needed_cm, cell_lengths_real_per_col=cell_lengths_real)
+
+        # 关键：禁 autofit + fixed layout + 设 gridCol/cell.width，否则 Word 用 autofit 覆盖成等分
+        table.autofit = False
+        table.allow_autofit = False
+        tblPr = table._tbl.tblPr
+        for old_layout in tblPr.findall(qn('w:tblLayout')):
+            tblPr.remove(old_layout)
+        layout = OxmlElement('w:tblLayout')
+        layout.set(qn('w:type'), 'fixed')
+        tblPr.append(layout)
+
+        # columns.width（兼容 python-docx 的对象模型）；精确 OOXML 在最后统一覆盖。
         for i, w in enumerate(widths_cm):
             table.columns[i].width = Cm(w)
-    except Exception:
-        pass
+
+        page_config = config.get('page', {})
+        available_cm = (
+            page_config.get('width', 21.0)
+            - page_config.get('margin_left', 3.18)
+            - page_config.get('margin_right', 3.18)
+        )
+        _apply_fixed_table_widths(table, widths_cm, available_cm)
+    except Exception as e:
+        print(f"⚠️  列宽调整失败: {e}")
 
 
 def parse_html_table(html_content):
@@ -784,7 +899,15 @@ def create_word_table_from_html(doc, html_content, md_file_path=None):
         # ── 第六步：优化列宽 ──
         _optimize_html_table_widths(table, num_cols, row_cells_list, config)
 
+        # 圆角边框效果
+        if table_config.get('rounded_corners', False) and table_config.get('border_enabled', True):
+            border_color = table_config.get('border_color', '#000000').lstrip('#')
+            border_width = table_config.get('border_width', 4)
+            _apply_rounded_corners(table, border_color, border_width)
+
+        add_table_space_after(doc, table_config)
         print(f"✅ 处理HTML表格: {num_rows} 行 x {num_cols} 列")
+        return table
     except Exception as e:
         print(f"⚠️  HTML表格处理失败: {e}")
         import traceback
@@ -837,12 +960,16 @@ def _apply_table_cell_margins(table, table_config):
         pass
 
 
-def _calc_column_widths(cell_lengths_per_col, num_cols, config):
-    """基于每列单元格内容长度的百分位数，按比例分配列宽。
+def _calc_column_widths(cell_lengths_per_col, num_cols, config, min_needed_cm=None, cell_lengths_real_per_col=None):
+    """按 P80 权重分配列宽，并将总宽严格约束在正文可用区。
 
-    核心思路：用 P80（第 80 百分位）衡量每列"典型单元格有多长"，
-    而非 SUM（被大量短单元格撑大）或 MAX（被单个异常值拉高）。
-    P80 高的列说明"大多数单元格都很长"，应给更多宽度以减少折行。
+    核心策略：
+    1. 每列先按表头内容计算期望最低宽 ``min_needed_cm``。
+    2. 期望宽合计未超页时，按 P80 内容权重瓜分剩余空间。
+    3. 期望宽合计超页时，允许长表头换行；每列保留动态可读下限，
+       剩余预算按期望宽的相对需求分配。
+    4. 返回值总和严格等于页面宽减左右页边距，最终整数舍入由
+       ``_widths_to_twips`` 统一处理。
     """
     page_config = config.get('page', {})
     page_width = page_config.get('width', 21.0)
@@ -850,33 +977,131 @@ def _calc_column_widths(cell_lengths_per_col, num_cols, config):
     margin_right = page_config.get('margin_right', 3.18)
     available_cm = page_width - margin_left - margin_right
 
-    MIN_CM = 0.8
+    if num_cols <= 0 or available_cm <= 0:
+        return []
 
-    # 计算每列的 P80 内容长度
-    col_weights = []
-    for i in range(num_cols):
-        lengths = cell_lengths_per_col.get(i, [])
-        if not lengths:
-            col_weights.append(0.0)
+    if min_needed_cm is None:
+        min_needed_cm = [1.0] * num_cols
+
+    min_needed_cm = list(min_needed_cm[:num_cols])
+    if len(min_needed_cm) < num_cols:
+        min_needed_cm.extend([1.0] * (num_cols - len(min_needed_cm)))
+
+    # 正常 A4 表格以 1.2cm 为可读下限；列数过多时按页面预算动态降低，
+    # 但仍为每列保留相同的基础空间，避免某列被压成 0。
+    readable_floor_cm = min(1.2, available_cm / num_cols * 0.8)
+    min_needed_cm = [max(readable_floor_cm, float(w)) for w in min_needed_cm]
+
+    # 1) 短列先按 min_needed 给定
+    widths_cm = list(min_needed_cm)
+    sum_min = sum(widths_cm)
+
+    # 2) 长列按 P80 比例瓜分剩余宽度
+    if sum_min < available_cm:
+        col_weights = []
+        for i in range(num_cols):
+            lengths = cell_lengths_per_col.get(i, [])
+            if not lengths:
+                col_weights.append(0.0)
+            else:
+                lengths_sorted = sorted(lengths)
+                p80_idx = int(len(lengths_sorted) * 0.8)
+                col_weights.append(lengths_sorted[min(p80_idx, len(lengths_sorted) - 1)])
+
+        total_weight = sum(col_weights) or 1.0
+        extra_cm = available_cm - sum_min
+
+        for i, w in enumerate(col_weights):
+            widths_cm[i] = widths_cm[i] + extra_cm * w / total_weight
+
+    # 3) 总需求超过正文区时，允许表头换行：每列先保留可读下限，
+    #    剩余预算按各列表头需求超出下限的相对权重分配。
+    #    这层是硬预算，不能再沿用“仅压单列 > 页面 70%”的旧启发式，
+    #    因为多列各自不宽但合计超宽时它不会生效。
+    else:
+        base_total = readable_floor_cm * num_cols
+        distributable = max(0.0, available_cm - base_total)
+        demands = [max(0.0, w - readable_floor_cm) for w in widths_cm]
+        total_demand = sum(demands)
+        if total_demand:
+            widths_cm = [
+                readable_floor_cm + distributable * demand / total_demand
+                for demand in demands
+            ]
         else:
-            lengths_sorted = sorted(lengths)
-            p80_idx = int(len(lengths_sorted) * 0.8)
-            col_weights.append(lengths_sorted[min(p80_idx, len(lengths_sorted) - 1)])
+            widths_cm = [available_cm / num_cols] * num_cols
 
-    total_weight = sum(col_weights) or 1.0
-    total_min = MIN_CM * num_cols
-    extra_cm = max(0, available_cm - total_min)
-
-    widths_cm = []
-    for w in col_weights:
-        widths_cm.append(MIN_CM + extra_cm * w / total_weight)
-
-    # 缩放确保不超页面
-    if sum(widths_cm) > available_cm:
-        scale = available_cm / sum(widths_cm)
-        widths_cm = [w * scale for w in widths_cm]
+    # 浮点误差只归入最后一列，使任何返回值都严格受正文区预算约束，
+    # 同时让正常表格尽量（实际为误差范围内）铺满正文可用宽度。
+    width_total = sum(widths_cm)
+    if width_total > 0:
+        widths_cm[-1] += available_cm - width_total
 
     return widths_cm
+
+
+def _widths_to_twips(widths_cm, available_cm):
+    """把相对列宽量化为总和精确等于正文区的整数 twips。"""
+    if not widths_cm:
+        return []
+    # 向下取整而非四舍五入：1 twip 虽小，向上舍入仍会在物理单位上
+    # 越过正文宽度；硬预算要求舍入后也不得超界。
+    target_twips = max(1, int(available_cm * 1440 / 2.54))
+    safe_widths = [max(0.0, float(width)) for width in widths_cm]
+    total = sum(safe_widths)
+    if total <= 0:
+        safe_widths = [1.0] * len(widths_cm)
+        total = len(widths_cm)
+
+    raw_twips = [width / total * target_twips for width in safe_widths]
+    twips = [int(value) for value in raw_twips]
+    remainder = target_twips - sum(twips)
+    order = sorted(
+        range(len(raw_twips)),
+        key=lambda index: raw_twips[index] - twips[index],
+        reverse=True,
+    )
+    for index in order[:remainder]:
+        twips[index] += 1
+    return twips
+
+
+def _apply_fixed_table_widths(table, widths_cm, available_cm):
+    """用同一组 twips 同步 tblW、tblGrid 与每行 tcW。"""
+    widths_twips = _widths_to_twips(widths_cm, available_cm)
+    if not widths_twips:
+        return
+
+    tbl_grid = table._tbl.find(qn('w:tblGrid'))
+    if tbl_grid is None:
+        raise ValueError('Markdown 表格缺少 tblGrid，无法同步固定列宽')
+    grid_cols = tbl_grid.findall(qn('w:gridCol'))
+    if len(grid_cols) != len(widths_twips):
+        raise ValueError(
+            f'tblGrid 列数 {len(grid_cols)} 与计算列数 {len(widths_twips)} 不一致'
+        )
+    for row in table.rows:
+        if len(row.cells) != len(widths_twips):
+            raise ValueError(
+                f'表格行列数 {len(row.cells)} 与计算列数 {len(widths_twips)} 不一致'
+            )
+
+    tbl_pr = table._tbl.tblPr
+    tbl_width = tbl_pr.find(qn('w:tblW'))
+    if tbl_width is None:
+        tbl_width = OxmlElement('w:tblW')
+        tbl_pr.insert(0, tbl_width)
+    tbl_width.set(qn('w:type'), 'dxa')
+    tbl_width.set(qn('w:w'), str(sum(widths_twips)))
+
+    for index, width in enumerate(widths_twips):
+        grid_cols[index].set(qn('w:w'), str(width))
+
+    for row in table.rows:
+        for index, cell in enumerate(row.cells):
+            tc_width = cell._tc.get_or_add_tcPr().get_or_add_tcW()
+            tc_width.set(qn('w:type'), 'dxa')
+            tc_width.set(qn('w:w'), str(widths_twips[index]))
 
 
 def _optimize_html_table_widths(table, num_cols, row_cells_list, config):

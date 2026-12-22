@@ -59,11 +59,21 @@ titles:
     align: "justify"
     indent: 24
 
+# ==================== 分页设置 ====================
+pagination:
+  page_break_before_headings: [] # 精确匹配标题文字；例：["本章小结", "动手练习"]
+
 # ==================== 段落设置 ====================
 paragraph:
   line_spacing: 1.5        # 行距倍数（1.0=单倍，1.5=1.5倍，2.0=双倍）
   first_line_indent: 24   # 首行缩进 (pt) - 24pt ≈ 2个字符
   align: "justify"       # 对齐方式
+
+# ==================== 法律文书结构识别 ====================
+# 启用后：抬头顶格不缩进、此致下一行受文单位顶格、文末落款整块右对齐且前空两行
+legal_layout:
+  enabled: true
+  blank_lines_before_signature: 2
 
 # ==================== 页码设置 ====================
 page_number:
@@ -83,6 +93,7 @@ table:
   border_color: "#000000"     # 边框颜色
   border_width: 4            # 边框宽度 (1/8 pt)
   line_spacing: 1.2          # 表格内行距
+  space_after: 6             # 表格组件后的固定留白（pt，exact 空段）
   row_height_cm: 0.8          # 行高 (cm)
   alignment: "center"         # 表格对齐方式 (left/center/right)
   cell_margin:
@@ -129,10 +140,19 @@ inline_code:
 
 # ==================== 引用块设置 ====================
 quote:
-  background_color: "#EAEAEA"  # 背景填充色 (浅灰色)
-  left_indent_inches: 0.2      # 左侧缩进 (英寸)
-  font_size: 9                 # 字号 (pt) - 小五号
-  line_spacing: 1.5            # 行距
+  background_color: "#F5F5F5" # 段落背景填充色；与 code_block.content 背景一致
+  padding:                     # 文字到灰底边缘的留白（pt）
+    top: 5
+    bottom: 5
+    left: 6
+    right: 6
+  space_before: 6              # 灰底块外部段前间距（pt）
+  space_after: 6               # 灰底块外部段后间距（pt）
+  paragraph_spacing: 6         # 内部空引用行生成的同底色 exact 空段高度（pt）
+  font_size: null              # null = 继承正文
+  line_spacing: null           # null = 继承正文
+  first_line_indent: 0         # 引用段首行缩进（pt）
+  align: justify
 
 # ==================== 数学公式设置 ====================
 math:
@@ -150,6 +170,10 @@ image:
 
 # ==================== 分割线设置 ====================
 horizontal_rule:
+  # style: border=段落底边框（推荐，自适应栏宽不折行）；character=重复字符（旧实现，会因字体回退变宽折行）
+  style: border              # 分割线渲染方式
+  border_size: 6               # 边框粗细，单位 1/8 pt（6=0.75pt）
+  border_space: 1              # 边框与文字间距 pt
   character: "─"              # 分割线字符
   repeat_count: 55            # 重复次数
   font: "Times New Roman"
